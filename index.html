@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>智慧座位即時看板</title>
+
+<!-- Firebase SDK v9 (compat mode) -->
+<script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-database-compat.js"></script>
+
+<style>
+/* ── Reset & Base ──────────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg-deep:      #080c14;
+  --bg-panel:     #0d1520;
+  --bg-card:      #111c2d;
+  --border-dim:   #1e3050;
+
+  --vacant:       #00e676;   /* 翠綠 */
+  --vacant-glow:  rgba(0,230,118,.25);
+  --occupied:     #ff1744;   /* 科技紅 */
+  --occupied-glow:rgba(255,23,68,.28);
+  --squatting:    #ffd600;   /* 警示黃 */
+  --squatting-glow:rgba(255,214,0,.22);
+  --offline:      #37474f;
+
+  --text-primary: #e8f0fe;
+  --text-dim:     #546e8a;
+  --text-mono:    'JetBrains Mono', 'Fira Code', 'Courier New', monospace;
+  --text-display: 'Segoe UI', system-ui, sans-serif;
+
+  --transition: 600ms cubic-bezier(.4,0,.2,1);
+}
+
+body {
+  background: var(--bg-deep);
+  color: var(--text-primary);
+  font-family: var(--text-display);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+}
+
+/* ── Scanline overlay (signature aesthetic risk) ──────────── */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 2px,
+    rgba(0,0,0,.06) 2px,
+    rgba(0,0,0,.06) 4px
+  );
+  pointer-events: none;
+  z-index: 1000;
+}
+
+/* ── Header ───────────────────────────────────────────────── */
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 40px;
+  border-bottom: 1px solid var(--border-dim);
+  background: var(--bg-panel);
+  position: relative;
+}
+
+.header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.header-eyebrow {
+  font-family: var(--text-mono);
+  font-size: 10px;
+  letter-spacing: .2em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.header-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  color: var(--text-primary);
+}
+
+.header-title span {
+  color: var(--vacant);
+}
+
+/* Live indicator */
+.live-badge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--text-mono);
+  font-size: 11px;
+  letter-spacing: .12em;
+  color: var(--vacant);
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--vacant);
+  animation: livePulse 1.8s ease-in-out infinite;
+}
+
+@keyframes livePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%       { opacity: .4; transform: scale(.7); }
+}
+
+.header-clock {
+  font-family: var(--text-mono);
+  font-size: 13px;
+  color: var(--text-dim);
+  text-align: right;
+}
+
+#clock-time {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: block;
+  letter-spacing: .06em;
+}
+
+/* ── Stats Bar ────────────────────────────────────────────── */
+.stats-bar {
+  display: flex;
+  gap: 0;
+  padding: 0 40px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-dim);
+}
+
+.stat-item {
+  flex: 1;
+  padding: 14px 20px;
+  border-right: 1px solid var(--border-dim);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.stat-item:last-child { border-right: none; }
+
+.stat-label {
+  font-family: var(--text-mono);
+  font-size: 9px;
+  letter-spacing: .18em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.stat-value {
+  font-family: var(--text-mono);
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.stat-value.vacant   { color: var(--vacant); }
+.stat-value.occupied { color: var(--occupied); }
+.stat-value.squat    { color: var(--squatting); }
+.stat-value.total    { color: var(--text-primary); }
+
+/* ── Main Content ─────────────────────────────────────────── */
+main {
+  flex: 1;
+  padding: 32px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+/* ── Room Section ─────────────────────────────────────────── */
+.room-section {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-dim);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.room-header {
+  padding: 12px 20px;
+  background: rgba(30,48,80,.5);
+  border-bottom: 1px solid var(--border-dim);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.room-label {
+  font-family: var(--text-mono);
+  font-size: 11px;
+  letter-spacing: .15em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.room-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: .03em;
+}
+
+/* ── Seat Grid (2 rows × 4 cols) ──────────────────────────── */
+.seat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 16px;
+  padding: 24px;
+}
+
+/* ── Seat Card ────────────────────────────────────────────── */
+.seat-card {
+  position: relative;
+  aspect-ratio: 1 / 1.1;
+  background: var(--bg-card);
+  border: 1px solid var(--border-dim);
+  border-radius: 3px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: default;
+  overflow: hidden;
+  transition: background var(--transition), border-color var(--transition),
+              box-shadow var(--transition);
+}
+
+/* Top accent bar */
+.seat-card::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 3px;
+  background: var(--border-dim);
+  transition: background var(--transition);
+}
+
+/* Live pulse ring — only for STATE_OCCUPIED */
+.seat-card::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: 3px;
+  opacity: 0;
+  transition: opacity var(--transition);
+}
+
+.seat-id {
+  font-family: var(--text-mono);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  transition: color var(--transition);
+}
+
+.seat-icon {
+  font-size: 24px;
+  line-height: 1;
+}
+
+.seat-status-label {
+  font-family: var(--text-mono);
+  font-size: 9px;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  transition: color var(--transition);
+}
+
+.seat-countdown {
+  font-family: var(--text-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--squatting);
+  letter-spacing: .04em;
+  min-height: 14px;
+}
+
+/* ── State: VACANT (0) ────────────────────────────────────── */
+.seat-card.state-0 {
+  background: rgba(0,230,118,.06);
+  border-color: rgba(0,230,118,.3);
+  box-shadow: 0 0 16px rgba(0,230,118,.08);
+}
+.seat-card.state-0::before { background: var(--vacant); }
+.seat-card.state-0 .seat-id     { color: var(--vacant); }
+.seat-card.state-0 .seat-status-label { color: rgba(0,230,118,.65); }
+
+/* ── State: OCCUPIED (1) ──────────────────────────────────── */
+.seat-card.state-1 {
+  background: rgba(255,23,68,.07);
+  border-color: rgba(255,23,68,.35);
+  box-shadow: 0 0 20px rgba(255,23,68,.12);
+}
+.seat-card.state-1::before { background: var(--occupied); }
+.seat-card.state-1::after {
+  box-shadow: 0 0 0 2px rgba(255,23,68,.5);
+  animation: pulseBorder 2s ease-in-out infinite;
+  opacity: 1;
+}
+.seat-card.state-1 .seat-id     { color: var(--occupied); }
+.seat-card.state-1 .seat-status-label { color: rgba(255,23,68,.65); }
+
+@keyframes pulseBorder {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(255,23,68,.5); }
+  50%       { box-shadow: 0 0 0 5px rgba(255,23,68,.15); }
+}
+
+/* ── State: SQUATTING (2) ─────────────────────────────────── */
+.seat-card.state-2 {
+  background: rgba(255,214,0,.05);
+  border-color: rgba(255,214,0,.35);
+  box-shadow: 0 0 16px rgba(255,214,0,.08);
+}
+.seat-card.state-2::before {
+  background: var(--squatting);
+  animation: warnBar 1.4s ease-in-out infinite;
+}
+.seat-card.state-2 .seat-id     { color: var(--squatting); }
+.seat-card.state-2 .seat-status-label { color: rgba(255,214,0,.65); }
+
+@keyframes warnBar {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: .3; }
+}
+
+/* ── State: OFFLINE ───────────────────────────────────────── */
+.seat-card.state-offline {
+  background: var(--bg-card);
+  border-color: var(--border-dim);
+  opacity: .55;
+}
+.seat-card.state-offline .seat-id     { color: var(--text-dim); }
+.seat-card.state-offline .seat-status-label { color: var(--text-dim); }
+
+/* ── Legend ───────────────────────────────────────────────── */
+.legend {
+  display: flex;
+  gap: 24px;
+  align-items: center;
+  padding: 0 40px 28px;
+  flex-wrap: wrap;
+}
+
+.legend-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--text-mono);
+  font-size: 10px;
+  letter-spacing: .1em;
+  color: var(--text-dim);
+}
+
+.legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 1px;
+}
+.legend-dot.vacant    { background: var(--vacant); }
+.legend-dot.occupied  { background: var(--occupied); }
+.legend-dot.squatting { background: var(--squatting); }
+
+/* ── Firebase status bar ──────────────────────────────────── */
+.firebase-status {
+  padding: 8px 40px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-dim);
+  font-family: var(--text-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  letter-spacing: .08em;
+  display: flex;
+  gap: 16px;
+  align-items: center;
+}
+
+#fb-status-dot {
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  flex-shrink: 0;
+}
+#fb-status-dot.connected { background: var(--vacant); }
+#fb-status-dot.error     { background: var(--occupied); }
+
+/* ── Responsive ───────────────────────────────────────────── */
+@media (max-width: 700px) {
+  header, .stats-bar, main, .legend, .firebase-status {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .seat-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; padding: 14px; }
+  .header-title { font-size: 16px; }
+  .stat-value { font-size: 18px; }
+}
+</style>
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────────── -->
+<header>
+  <div class="header-left">
+    <span class="header-eyebrow">智慧座位管理系統 · IoT Dashboard</span>
+    <h1 class="header-title">座位 <span>即時</span> 看板</h1>
+  </div>
+  <div class="live-badge">
+    <div class="live-dot"></div>
+    LIVE
+  </div>
+  <div class="header-clock">
+    <span id="clock-time">--:--:--</span>
+    <span id="clock-date" style="font-size:10px;color:var(--text-dim);letter-spacing:.05em;"></span>
+  </div>
+</header>
+
+<!-- ── Stats Bar ───────────────────────────────────────────── -->
+<div class="stats-bar">
+  <div class="stat-item">
+    <span class="stat-label">剩餘空位</span>
+    <span class="stat-value vacant" id="stat-vacant">–</span>
+  </div>
+  <div class="stat-item">
+    <span class="stat-label">使用中</span>
+    <span class="stat-value occupied" id="stat-occupied">–</span>
+  </div>
+  <div class="stat-item">
+    <span class="stat-label">物品佔位</span>
+    <span class="stat-value squat" id="stat-squatting">–</span>
+  </div>
+  <div class="stat-item">
+    <span class="stat-label">座位總數</span>
+    <span class="stat-value total" id="stat-total">8</span>
+  </div>
+</div>
+
+<!-- ── Seat Grid ───────────────────────────────────────────── -->
+<main>
+  <div class="room-section">
+    <div class="room-header">
+      <span class="room-label">教室</span>
+      <span class="room-name">工程館 301 自習室</span>
+    </div>
+    <div class="seat-grid" id="seat-grid">
+      <!-- Seats injected by JS -->
+    </div>
+  </div>
+</main>
+
+<!-- ── Legend ──────────────────────────────────────────────── -->
+<div class="legend">
+  <div class="legend-item"><div class="legend-dot vacant"></div>空位 — 歡迎入座</div>
+  <div class="legend-item"><div class="legend-dot occupied"></div>使用中 — 有人在座</div>
+  <div class="legend-item"><div class="legend-dot squatting"></div>物品佔位 — 倒數釋出</div>
+</div>
+
+<!-- ── Firebase Status ─────────────────────────────────────── -->
+<div class="firebase-status">
+  <div id="fb-status-dot"></div>
+  <span id="fb-status-text">正在連線至 Firebase…</span>
+  <span style="margin-left:auto;opacity:.5;">最後更新：<span id="last-update">–</span></span>
+</div>
+
+<script>
+// ============================================================
+//  ★ Firebase 設定區 — 請替換成您自己的專案設定
+//    取得路徑：Firebase Console → 專案設定 → 您的應用程式
+// ============================================================
+const FIREBASE_CONFIG = {
+  apiKey:            "YOUR_API_KEY",
+  authDomain:        "YOUR_PROJECT_ID.firebaseapp.com",
+  databaseURL:       "https://YOUR_PROJECT_ID-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId:         "YOUR_PROJECT_ID",
+  storageBucket:     "YOUR_PROJECT_ID.appspot.com",
+  messagingSenderId: "YOUR_SENDER_ID",
+  appId:             "YOUR_APP_ID"
+};
+
+// ── 座位定義（與 ESP32 端的 SEAT_ID 對應） ───────────────────
+const SEATS = [
+  { id: "A1", path: "Seats/A1" },
+  { id: "A2", path: "Seats/A2" },
+  { id: "A3", path: "Seats/A3" },
+  { id: "A4", path: "Seats/A4" },
+  { id: "B1", path: "Seats/B1" },
+  { id: "B2", path: "Seats/B2" },
+  { id: "B3", path: "Seats/B3" },
+  { id: "B4", path: "Seats/B4" },
+];
+
+const SEAT_ICONS  = { 0: "🪑", 1: "🧑‍💻", 2: "🎒" };
+const SEAT_LABELS = { 0: "VACANT", 1: "OCCUPIED", 2: "SQUATTING" };
+const SQUATTING_DURATION_MS = 20 * 60 * 1000; // 20 分鐘
+
+// ── 執行時狀態 ────────────────────────────────────────────────
+const seatState      = {};  // { seatId: { status, squattingStart } }
+const countdownHandles = {}; // { seatId: intervalId }
+
+// ============================================================
+//  初始化 — 產生 DOM 座位格
+// ============================================================
+function initGrid() {
+  const grid = document.getElementById("seat-grid");
+  SEATS.forEach(seat => {
+    const card = document.createElement("div");
+    card.className = "seat-card state-offline";
+    card.id = `seat-${seat.id}`;
+    card.innerHTML = `
+      <div class="seat-id">${seat.id}</div>
+      <div class="seat-icon" id="icon-${seat.id}">⬛</div>
+      <div class="seat-status-label" id="label-${seat.id}">OFFLINE</div>
+      <div class="seat-countdown" id="cd-${seat.id}"></div>
+    `;
+    grid.appendChild(card);
+    seatState[seat.id] = { status: -1, squattingStart: null };
+  });
+}
+
+// ============================================================
+//  座位狀態更新（Firebase onValue 回調後呼叫）
+// ============================================================
+function updateSeatUI(seatId, data) {
+  const card   = document.getElementById(`seat-${seatId}`);
+  const icon   = document.getElementById(`icon-${seatId}`);
+  const label  = document.getElementById(`label-${seatId}`);
+  const cdEl   = document.getElementById(`cd-${seatId}`);
+  if (!card) return;
+
+  const status = (data && data.status !== undefined) ? Number(data.status) : -1;
+  const prev   = seatState[seatId].status;
+
+  // 移除所有舊狀態 class
+  card.className = "seat-card";
+
+  if (status === -1) {
+    card.classList.add("state-offline");
+    icon.textContent  = "⬛";
+    label.textContent = "OFFLINE";
+    cdEl.textContent  = "";
+    stopCountdown(seatId);
+  } else if (status === 0) {
+    card.classList.add("state-0");
+    icon.textContent  = SEAT_ICONS[0];
+    label.textContent = SEAT_LABELS[0];
+    cdEl.textContent  = "";
+    stopCountdown(seatId);
+    seatState[seatId].squattingStart = null;
+  } else if (status === 1) {
+    card.classList.add("state-1");
+    icon.textContent  = SEAT_ICONS[1];
+    label.textContent = SEAT_LABELS[1];
+    cdEl.textContent  = "";
+    stopCountdown(seatId);
+    seatState[seatId].squattingStart = null;
+  } else if (status === 2) {
+    card.classList.add("state-2");
+    icon.textContent  = SEAT_ICONS[2];
+    label.textContent = SEAT_LABELS[2];
+
+    // 只在剛進入佔位狀態時記錄開始時間
+    if (prev !== 2) {
+      seatState[seatId].squattingStart = Date.now();
+    }
+    // 若 Firebase 有存 squatting_since timestamp 則優先使用
+    if (data.squatting_since) {
+      seatState[seatId].squattingStart = data.squatting_since * 1000;
+    }
+
+    stopCountdown(seatId);
+    startCountdown(seatId, cdEl);
+  }
+
+  seatState[seatId].status = status;
+  updateStats();
+
+  // 更新最後更新時間
+  const now = new Date();
+  document.getElementById("last-update").textContent =
+    now.toLocaleTimeString("zh-TW");
+}
+
+// ============================================================
+//  倒數計時器 — 狀態 2 專用
+// ============================================================
+function startCountdown(seatId, cdEl) {
+  countdownHandles[seatId] = setInterval(() => {
+    const start = seatState[seatId].squattingStart;
+    if (!start) { cdEl.textContent = ""; return; }
+
+    const elapsed   = Date.now() - start;
+    const remaining = SQUATTING_DURATION_MS - elapsed;
+
+    if (remaining <= 0) {
+      cdEl.textContent = "⚠ 逾時";
+      cdEl.style.color = "#ff1744";
+      stopCountdown(seatId);
+    } else {
+      const m = Math.floor(remaining / 60000);
+      const s = Math.floor((remaining % 60000) / 1000);
+      cdEl.textContent = `${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")} 後釋出`;
+      cdEl.style.color = remaining < 5 * 60 * 1000 ? "#ff6d00" : "var(--squatting)";
+    }
+  }, 1000);
+}
+
+function stopCountdown(seatId) {
+  if (countdownHandles[seatId]) {
+    clearInterval(countdownHandles[seatId]);
+    delete countdownHandles[seatId];
+  }
+}
+
+// ============================================================
+//  統計欄更新
+// ============================================================
+function updateStats() {
+  let vacant = 0, occupied = 0, squatting = 0;
+  SEATS.forEach(s => {
+    const st = seatState[s.id].status;
+    if (st === 0) vacant++;
+    else if (st === 1) occupied++;
+    else if (st === 2) squatting++;
+  });
+  document.getElementById("stat-vacant").textContent    = vacant;
+  document.getElementById("stat-occupied").textContent  = occupied;
+  document.getElementById("stat-squatting").textContent = squatting;
+  document.getElementById("stat-total").textContent     = SEATS.length;
+}
+
+// ============================================================
+//  時鐘
+// ============================================================
+function updateClock() {
+  const now = new Date();
+  document.getElementById("clock-time").textContent =
+    now.toLocaleTimeString("zh-TW", { hour12: false });
+  document.getElementById("clock-date").textContent =
+    now.toLocaleDateString("zh-TW", { weekday:"short", month:"numeric", day:"numeric" });
+}
+
+// ============================================================
+//  Firebase 初始化 + 即時監聽
+// ============================================================
+function initFirebase() {
+  const fbDot  = document.getElementById("fb-status-dot");
+  const fbText = document.getElementById("fb-status-text");
+
+  try {
+    firebase.initializeApp(FIREBASE_CONFIG);
+    const db = firebase.database();
+
+    // 監聽連線狀態
+    db.ref(".info/connected").on("value", snap => {
+      if (snap.val() === true) {
+        fbDot.className  = "connected";
+        fbText.textContent = "Firebase 已連線 · 即時同步中";
+      } else {
+        fbDot.className  = "error";
+        fbText.textContent = "Firebase 連線中斷，嘗試重連…";
+      }
+    });
+
+    // 為每個座位建立獨立的即時監聽
+    SEATS.forEach(seat => {
+      db.ref(seat.path).on("value", snap => {
+        updateSeatUI(seat.id, snap.val());
+      }, err => {
+        console.error(`Firebase 讀取 ${seat.path} 失敗:`, err);
+        updateSeatUI(seat.id, null);
+      });
+    });
+
+  } catch (err) {
+    fbDot.className  = "error";
+    fbText.textContent = `Firebase 初始化失敗：${err.message}`;
+    console.error(err);
+    // 失敗時顯示模擬資料，方便 UI 開發測試
+    loadDemoData();
+  }
+}
+
+// ============================================================
+//  Demo 模擬資料（Firebase 未設定時使用）
+// ============================================================
+function loadDemoData() {
+  const demo = [
+    { id:"A1", status:0 },
+    { id:"A2", status:1 },
+    { id:"A3", status:2, squatting_since: Math.floor((Date.now() - 5*60*1000)/1000) },
+    { id:"A4", status:0 },
+    { id:"B1", status:1 },
+    { id:"B2", status:0 },
+    { id:"B3", status:2, squatting_since: Math.floor((Date.now() - 12*60*1000)/1000) },
+    { id:"B4", status:1 },
+  ];
+  demo.forEach(d => updateSeatUI(d.id, d));
+
+  document.getElementById("fb-status-dot").className = "error";
+  document.getElementById("fb-status-text").textContent =
+    "⚠ Firebase 未設定 — 顯示模擬資料 (Demo Mode)";
+}
+
+// ============================================================
+//  啟動
+// ============================================================
+initGrid();
+updateClock();
+setInterval(updateClock, 1000);
+initFirebase();
+</script>
+</body>
+</html>
